@@ -1,0 +1,553 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+Парсер XML файлов 1С (формат "Конвертация данных 2.0") в CSV.
+
+Извлекает объекты из XML и создаёт отдельный CSV файл для каждого типа объекта.
+Поддерживает большие файлы (потоковый парсинг), логирование и продолжение работы.
+
+Использование:
+    python data_from_xml_1c_to_csv.py <xml_file> [--start-line N] [--clear-output]
+
+Примеры:
+    python data_from_xml_1c_to_csv.py temp_bp_erp.xml
+    python data_from_xml_1c_to_csv.py temp_bp_erp.xml --clear-output
+    python data_from_xml_1c_to_csv.py temp_bp_erp.xml --start-line 19436
+    python data_from_xml_1c_to_csv.py temp_bp_erp.xml --start-line 19436 --clear-output
+"""
+
+import argparse
+import csv
+import os
+import sys
+import shutil
+import logging
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Set
+from collections import defaultdict
+
+from lxml import etree
+
+
+# Константы
+OUTPUT_DIR = "output"
+LOGS_DIR = "logs"
+CSV_DELIMITER = ";"
+CSV_ENCODING = "utf-8"
+EMPTY_VALUE = "NULL"
+EMPTY_DATE = "0001-01-01T00:00:00"
+LOG_FLUSH_INTERVAL = 100  # Записывать в лог каждые N объектов
+
+
+class CSVManager:
+    """
+    Управляет CSV файлами для разных типов объектов.
+    Поддерживает динамическое добавление колонок и дозапись.
+    """
+    
+    def __init__(self, output_dir: str):
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Словарь: тип объекта -> {columns: set, file_handle: TextIO, writer: csv.writer}
+        self.files: Dict[str, dict] = {}
+        # Словарь: тип объекта -> список строк для записи (буфер)
+        self.buffers: Dict[str, list] = defaultdict(list)
+        # Словарь: тип объекта -> порядок колонок
+        self.column_orders: Dict[str, list] = {}
+        
+    def _get_csv_path(self, object_type: str) -> Path:
+        """Возвращает путь к CSV файлу для типа объекта."""
+        # Заменяем недопустимые символы в имени файла
+        safe_name = object_type.replace("/", "_").replace("\\", "_")
+        return self.output_dir / f"{safe_name}.csv"
+    
+    def _load_existing_columns(self, object_type: str) -> list:
+        """Загружает существующие колонки из CSV файла."""
+        csv_path = self._get_csv_path(object_type)
+        if csv_path.exists():
+            try:
+                with open(csv_path, 'r', encoding=CSV_ENCODING) as f:
+                    reader = csv.reader(f, delimiter=CSV_DELIMITER)
+                    header = next(reader, None)
+                    if header:
+                        return header
+            except Exception:
+                pass
+        return []
+    
+    def _init_file(self, object_type: str, columns: Set[str]) -> None:
+        """Инициализирует или открывает CSV файл для типа объекта."""
+        csv_path = self._get_csv_path(object_type)
+        
+        # Загружаем существующие колонки
+        existing_columns = self._load_existing_columns(object_type)
+        
+        if existing_columns:
+            # Файл существует - дозаписываем
+            # Объединяем существующие колонки с новыми
+            all_columns = existing_columns.copy()
+            for col in sorted(columns):
+                if col not in all_columns:
+                    all_columns.append(col)
+            
+            self.column_orders[object_type] = all_columns
+            
+            # Если добавились новые колонки - нужно перезаписать файл с новым заголовком
+            if set(all_columns) != set(existing_columns):
+                self._rewrite_with_new_columns(object_type, existing_columns, all_columns)
+            
+            # Открываем для дозаписи
+            file_handle = open(csv_path, 'a', encoding=CSV_ENCODING, newline='')
+            writer = csv.writer(file_handle, delimiter=CSV_DELIMITER, quoting=csv.QUOTE_MINIMAL)
+        else:
+            # Новый файл
+            all_columns = sorted(columns)
+            self.column_orders[object_type] = all_columns
+            
+            file_handle = open(csv_path, 'w', encoding=CSV_ENCODING, newline='')
+            writer = csv.writer(file_handle, delimiter=CSV_DELIMITER, quoting=csv.QUOTE_MINIMAL)
+            writer.writerow(all_columns)  # Записываем заголовок
+            file_handle.flush()
+        
+        self.files[object_type] = {
+            'file_handle': file_handle,
+            'writer': writer,
+            'columns': set(all_columns)
+        }
+    
+    def _rewrite_with_new_columns(self, object_type: str, old_columns: list, new_columns: list) -> None:
+        """Перезаписывает CSV файл с новыми колонками."""
+        csv_path = self._get_csv_path(object_type)
+        temp_path = csv_path.with_suffix('.csv.tmp')
+        
+        # Читаем старые данные и записываем с новыми колонками
+        with open(csv_path, 'r', encoding=CSV_ENCODING) as old_file:
+            reader = csv.DictReader(old_file, delimiter=CSV_DELIMITER)
+            
+            with open(temp_path, 'w', encoding=CSV_ENCODING, newline='') as new_file:
+                writer = csv.writer(new_file, delimiter=CSV_DELIMITER, quoting=csv.QUOTE_MINIMAL)
+                writer.writerow(new_columns)
+                
+                for row in reader:
+                    new_row = []
+                    for col in new_columns:
+                        new_row.append(row.get(col, EMPTY_VALUE))
+                    writer.writerow(new_row)
+        
+        # Заменяем файл
+        os.replace(temp_path, csv_path)
+    
+    def write_object(self, object_type: str, properties: Dict[str, str]) -> None:
+        """Записывает объект в соответствующий CSV файл."""
+        columns = set(properties.keys())
+        
+        # Инициализируем файл, если ещё не открыт
+        if object_type not in self.files:
+            self._init_file(object_type, columns)
+        
+        file_info = self.files[object_type]
+        current_columns = file_info['columns']
+        
+        # Проверяем, есть ли новые колонки
+        new_columns = columns - current_columns
+        if new_columns:
+            # Закрываем файл, перезаписываем с новыми колонками, открываем заново
+            file_info['file_handle'].close()
+            
+            old_order = self.column_orders[object_type]
+            new_order = old_order + sorted(new_columns)
+            self._rewrite_with_new_columns(object_type, old_order, new_order)
+            
+            self.column_orders[object_type] = new_order
+            
+            # Открываем для дозаписи
+            csv_path = self._get_csv_path(object_type)
+            file_handle = open(csv_path, 'a', encoding=CSV_ENCODING, newline='')
+            writer = csv.writer(file_handle, delimiter=CSV_DELIMITER, quoting=csv.QUOTE_MINIMAL)
+            
+            self.files[object_type] = {
+                'file_handle': file_handle,
+                'writer': writer,
+                'columns': set(new_order)
+            }
+            file_info = self.files[object_type]
+        
+        # Формируем строку в правильном порядке колонок
+        row = []
+        for col in self.column_orders[object_type]:
+            row.append(properties.get(col, EMPTY_VALUE))
+        
+        # Записываем
+        file_info['writer'].writerow(row)
+        file_info['file_handle'].flush()  # Неблокирующая запись - сразу сбрасываем буфер
+    
+    def close_all(self) -> None:
+        """Закрывает все открытые файлы."""
+        for file_info in self.files.values():
+            try:
+                file_info['file_handle'].close()
+            except Exception:
+                pass
+        self.files.clear()
+
+
+class XMLParser:
+    """
+    Парсер XML файлов 1С в формате "Конвертация данных 2.0".
+    Использует потоковый парсинг для обработки больших файлов.
+    """
+    
+    def __init__(self, xml_path: str, csv_manager: CSVManager, logger: logging.Logger):
+        self.xml_path = Path(xml_path)
+        self.csv_manager = csv_manager
+        self.logger = logger
+        self.objects_processed = 0
+        self.current_line = 0
+        
+    def _extract_value(self, element: etree._Element) -> str:
+        """Извлекает значение из элемента Свойство."""
+        # Ищем элемент Значение
+        value_elem = element.find("Значение")
+        if value_elem is not None:
+            return value_elem.text.strip() if value_elem.text else EMPTY_VALUE
+        
+        # Ищем элемент Пусто
+        empty_elem = element.find("Пусто")
+        if empty_elem is not None:
+            # Проверяем тип свойства для определения формата пустого значения
+            prop_type = element.get("Тип", "")
+            if "Дата" in prop_type:
+                return EMPTY_DATE
+            return EMPTY_VALUE
+        
+        # Если есть вложенная Ссылка - извлекаем из неё
+        ref_elem = element.find("Ссылка")
+        if ref_elem is not None:
+            return self._extract_reference_value(ref_elem)
+        
+        return EMPTY_VALUE
+    
+    def _extract_reference_value(self, ref_elem: etree._Element) -> str:
+        """Извлекает значение из элемента Ссылка (вложенный объект)."""
+        # Ищем УникальныйИдентификатор или первое свойство со значением
+        for prop in ref_elem.findall("Свойство"):
+            prop_name = prop.get("Имя", "")
+            if "УникальныйИдентификатор" in prop_name or prop_name == "GUID":
+                value_elem = prop.find("Значение")
+                if value_elem is not None and value_elem.text:
+                    return value_elem.text.strip()
+            
+            # Если не GUID, берём первое непустое значение
+            value_elem = prop.find("Значение")
+            if value_elem is not None and value_elem.text:
+                return value_elem.text.strip()
+        
+        return EMPTY_VALUE
+    
+    def _extract_properties_from_element(self, element: etree._Element, prefix: str = "") -> Dict[str, str]:
+        """Извлекает свойства из элемента (Объект или Ссылка)."""
+        properties = {}
+        
+        for child in element:
+            tag = etree.QName(child).localname if isinstance(child.tag, str) else child.tag
+            
+            if tag == "Свойство":
+                prop_name = child.get("Имя", "unknown")
+                # Убираем фигурные скобки из имени
+                prop_name = prop_name.strip("{}")
+                
+                full_name = f"{prefix}{prop_name}" if prefix else prop_name
+                properties[full_name] = self._extract_value(child)
+                
+            elif tag == "Ссылка":
+                # Извлекаем свойства из Ссылка
+                ref_props = self._extract_properties_from_element(child, prefix)
+                properties.update(ref_props)
+                
+            elif tag == "ТабличнаяЧасть":
+                # Игнорируем табличные части (пока)
+                continue
+        
+        return properties
+    
+    def _process_object(self, obj_elem: etree._Element) -> None:
+        """Обрабатывает один элемент Объект."""
+        object_type = obj_elem.get("Тип", "unknown")
+        
+        # Извлекаем свойства (без метаданных _ИмяПравила и _Нпп)
+        properties = self._extract_properties_from_element(obj_elem)
+        
+        # Записываем в CSV
+        self.csv_manager.write_object(object_type, properties)
+        
+        self.objects_processed += 1
+        
+        # Логируем прогресс
+        if self.objects_processed % LOG_FLUSH_INTERVAL == 0:
+            self.logger.info(
+                f"Обработано объектов: {self.objects_processed}, "
+                f"последняя строка XML: {self.current_line}, "
+                f"текущий тип: {object_type}"
+            )
+    
+    def parse(self, start_line: int = 0) -> None:
+        """
+        Парсит XML файл и извлекает объекты.
+        
+        Args:
+            start_line: Номер строки, с которой начать обработку (для продолжения)
+        """
+        self.logger.info(f"Начало парсинга файла: {self.xml_path}")
+        self.logger.info(f"Стартовая строка: {start_line}")
+        
+        # Используем iterparse для потокового чтения
+        context = etree.iterparse(
+            str(self.xml_path),
+            events=('end',),
+            tag='Объект',
+            encoding='utf-8'
+        )
+        
+        try:
+            for event, elem in context:
+                # Получаем номер строки
+                self.current_line = elem.sourceline if hasattr(elem, 'sourceline') else 0
+                
+                # Пропускаем объекты до стартовой строки
+                if self.current_line < start_line:
+                    # Очищаем память
+                    elem.clear()
+                    while elem.getprevious() is not None:
+                        del elem.getparent()[0]
+                    continue
+                
+                # Обрабатываем объект
+                try:
+                    self._process_object(elem)
+                except Exception as e:
+                    self.logger.error(
+                        f"Ошибка обработки объекта на строке {self.current_line}: {e}"
+                    )
+                
+                # Очищаем память (важно для больших файлов)
+                elem.clear()
+                while elem.getprevious() is not None:
+                    del elem.getparent()[0]
+                    
+        except etree.XMLSyntaxError as e:
+            self.logger.error(f"Ошибка синтаксиса XML: {e}")
+            raise
+        finally:
+            del context
+        
+        self.logger.info(
+            f"Парсинг завершён. Всего обработано объектов: {self.objects_processed}, "
+            f"последняя строка: {self.current_line}"
+        )
+
+
+def remove_duplicates_from_csv_files(output_dir: str, logger: logging.Logger) -> None:
+    """
+    Удаляет дубликаты из всех CSV файлов в директории.
+    Дубликаты определяются по всем колонкам (полное совпадение строки).
+    """
+    output_path = Path(output_dir)
+    csv_files = list(output_path.glob("*.csv"))
+    
+    if not csv_files:
+        logger.info("Нет CSV файлов для обработки дубликатов")
+        return
+    
+    logger.info(f"Начало удаления дубликатов из {len(csv_files)} файлов...")
+    total_duplicates_removed = 0
+    
+    for csv_file in csv_files:
+        try:
+            # Читаем файл
+            with open(csv_file, 'r', encoding=CSV_ENCODING) as f:
+                reader = csv.reader(f, delimiter=CSV_DELIMITER)
+                header = next(reader, None)
+                if not header:
+                    continue
+                
+                rows = list(reader)
+            
+            original_count = len(rows)
+            
+            # Удаляем дубликаты (сохраняем порядок)
+            seen = set()
+            unique_rows = []
+            for row in rows:
+                row_tuple = tuple(row)
+                if row_tuple not in seen:
+                    seen.add(row_tuple)
+                    unique_rows.append(row)
+            
+            duplicates_removed = original_count - len(unique_rows)
+            total_duplicates_removed += duplicates_removed
+            
+            # Перезаписываем файл только если были дубликаты
+            if duplicates_removed > 0:
+                with open(csv_file, 'w', encoding=CSV_ENCODING, newline='') as f:
+                    writer = csv.writer(f, delimiter=CSV_DELIMITER, quoting=csv.QUOTE_MINIMAL)
+                    writer.writerow(header)
+                    writer.writerows(unique_rows)
+                
+                logger.info(
+                    f"  {csv_file.name}: удалено {duplicates_removed} дубликатов "
+                    f"(было {original_count}, стало {len(unique_rows)})"
+                )
+            else:
+                logger.info(f"  {csv_file.name}: дубликатов не найдено ({original_count} строк)")
+                
+        except Exception as e:
+            logger.error(f"Ошибка обработки файла {csv_file.name}: {e}")
+    
+    logger.info(f"Удаление дубликатов завершено. Всего удалено: {total_duplicates_removed}")
+
+
+def clear_output_directory(output_dir: str, logger: logging.Logger) -> None:
+    """Очищает директорию вывода."""
+    output_path = Path(output_dir)
+    if output_path.exists():
+        for item in output_path.iterdir():
+            if item.is_file():
+                item.unlink()
+                logger.info(f"Удалён файл: {item.name}")
+        logger.info("Папка output очищена")
+    else:
+        output_path.mkdir(parents=True, exist_ok=True)
+        logger.info("Папка output создана")
+
+
+def setup_logging(logs_dir: str, xml_filename: str) -> logging.Logger:
+    """Настраивает логирование."""
+    logs_path = Path(logs_dir)
+    logs_path.mkdir(parents=True, exist_ok=True)
+    
+    # Имя лог-файла включает имя XML и timestamp
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_filename = f"{Path(xml_filename).stem}_{timestamp}.log"
+    log_path = logs_path / log_filename
+    
+    # Создаём логгер
+    logger = logging.getLogger("xml_parser")
+    logger.setLevel(logging.INFO)
+    
+    # Очищаем существующие хендлеры (для повторных запусков)
+    logger.handlers.clear()
+    
+    # Формат логов
+    formatter = logging.Formatter(
+        '%(asctime)s | %(levelname)s | %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    
+    # Хендлер для файла
+    file_handler = logging.FileHandler(log_path, encoding='utf-8')
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+    
+    # Хендлер для консоли
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+    
+    return logger
+
+
+def main():
+    """Точка входа."""
+    parser = argparse.ArgumentParser(
+        description='Парсер XML файлов 1С (Конвертация данных 2.0) в CSV'
+    )
+    parser.add_argument(
+        'xml_file',
+        help='Путь к XML файлу для парсинга'
+    )
+    parser.add_argument(
+        '--start-line',
+        type=int,
+        default=0,
+        help='Номер строки XML, с которой начать обработку (для продолжения после падения)'
+    )
+    parser.add_argument(
+        '--clear-output',
+        action='store_true',
+        help='Очистить папку output перед запуском (по умолчанию: дозапись в существующие файлы)'
+    )
+    
+    args = parser.parse_args()
+    
+    # Проверяем существование файла
+    xml_path = Path(args.xml_file)
+    if not xml_path.exists():
+        print(f"Ошибка: файл не найден: {xml_path}")
+        sys.exit(1)
+    
+    # Определяем директории относительно XML файла
+    base_dir = xml_path.parent
+    output_dir = base_dir / OUTPUT_DIR
+    logs_dir = base_dir / LOGS_DIR
+    
+    # Настраиваем логирование
+    logger = setup_logging(str(logs_dir), xml_path.name)
+    
+    logger.info("=" * 60)
+    logger.info("Запуск парсера XML 1С -> CSV")
+    logger.info(f"XML файл: {xml_path}")
+    logger.info(f"Директория вывода: {output_dir}")
+    logger.info(f"Директория логов: {logs_dir}")
+    logger.info(f"Стартовая строка: {args.start_line}")
+    logger.info(f"Очистка output: {'Да' if args.clear_output else 'Нет (дозапись)'}")
+    logger.info("=" * 60)
+    
+    # Очищаем папку output если указан флаг
+    if args.clear_output:
+        clear_output_directory(str(output_dir), logger)
+    
+    # Создаём менеджер CSV
+    csv_manager = CSVManager(str(output_dir))
+    
+    try:
+        # Создаём парсер и запускаем
+        xml_parser = XMLParser(str(xml_path), csv_manager, logger)
+        xml_parser.parse(start_line=args.start_line)
+        
+        # Закрываем файлы перед удалением дубликатов
+        csv_manager.close_all()
+        
+        # Удаляем дубликаты из CSV файлов
+        logger.info("=" * 60)
+        remove_duplicates_from_csv_files(str(output_dir), logger)
+        
+        logger.info("=" * 60)
+        logger.info("Парсинг успешно завершён!")
+        
+        # Выводим итоговую информацию в консоль
+        print()
+        print("=" * 60)
+        print(f"ИТОГО: Всего обработано объектов: {xml_parser.objects_processed}")
+        print("=" * 60)
+        
+    except KeyboardInterrupt:
+        logger.warning("Парсинг прерван пользователем (Ctrl+C)")
+        logger.info(f"Последняя обработанная строка: {xml_parser.current_line}")
+        logger.info(f"Для продолжения используйте: --start-line {xml_parser.current_line}")
+        print()
+        print(f"Для продолжения используйте: python {sys.argv[0]} {args.xml_file} --start-line {xml_parser.current_line}")
+        
+    except Exception as e:
+        logger.exception(f"Критическая ошибка: {e}")
+        if 'xml_parser' in locals():
+            logger.info(f"Последняя обработанная строка: {xml_parser.current_line}")
+        sys.exit(1)
+        
+    finally:
+        csv_manager.close_all()
+
+
+if __name__ == "__main__":
+    main()
