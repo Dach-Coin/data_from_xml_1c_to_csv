@@ -22,6 +22,7 @@ import os
 import sys
 import shutil
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Set
@@ -612,6 +613,110 @@ def remove_duplicates_from_csv_files(output_dir: str, logger: logging.Logger) ->
     logger.info(f"Удаление дубликатов завершено. Всего удалено: {total_duplicates_removed}")
 
 
+def sort_csv_files(output_dir: str, logger: logging.Logger) -> None:
+    """
+    Сортирует строки во всех CSV файлах в директории.
+    
+    Порядок сортировки:
+    1. GUID (возрастание)
+    2. Наименование или _ВладелецНаименование (возрастание) - если есть
+    3. Код или _ВладелецКод (возрастание) - если есть
+    """
+    output_path = Path(output_dir)
+    csv_files = list(output_path.glob("*.csv"))
+    
+    if not csv_files:
+        logger.info("Нет CSV файлов для сортировки")
+        return
+    
+    logger.info(f"Начало сортировки {len(csv_files)} файлов...")
+    
+    for csv_file in csv_files:
+        try:
+            # Читаем файл
+            with open(csv_file, 'r', encoding=CSV_ENCODING) as f:
+                reader = csv.reader(f, delimiter=CSV_DELIMITER)
+                header = next(reader, None)
+                if not header:
+                    continue
+                
+                rows = list(reader)
+            
+            if not rows:
+                logger.info(f"  {csv_file.name}: пустой файл, сортировка не требуется")
+                continue
+            
+            # Определяем индексы колонок для сортировки
+            # GUID: сначала ищем обычный, потом _ВладелецGUID
+            if "GUID" in header:
+                guid_idx = header.index("GUID")
+            elif "_ВладелецGUID" in header:
+                guid_idx = header.index("_ВладелецGUID")
+            else:
+                guid_idx = -1
+            
+            # Наименование: сначала ищем обычное, потом _ВладелецНаименование
+            if "Наименование" in header:
+                name_idx = header.index("Наименование")
+            elif "_ВладелецНаименование" in header:
+                name_idx = header.index("_ВладелецНаименование")
+            else:
+                name_idx = -1
+            
+            # Код: сначала ищем обычный, потом _ВладелецКод
+            if "Код" in header:
+                code_idx = header.index("Код")
+            elif "_ВладелецКод" in header:
+                code_idx = header.index("_ВладелецКод")
+            else:
+                code_idx = -1
+            
+            # Формируем ключ сортировки
+            def sort_key(row):
+                # Расширяем row до размера header если нужно
+                while len(row) < len(header):
+                    row.append("")
+                
+                key = []
+                # GUID
+                if guid_idx >= 0:
+                    key.append(row[guid_idx].lower() if row[guid_idx] else "")
+                # Наименование
+                if name_idx >= 0:
+                    key.append(row[name_idx].lower() if row[name_idx] else "")
+                # Код
+                if code_idx >= 0:
+                    key.append(row[code_idx].lower() if row[code_idx] else "")
+                
+                return tuple(key) if key else ("",)
+            
+            # Сортируем
+            sorted_rows = sorted(rows, key=sort_key)
+            
+            # Перезаписываем файл
+            with open(csv_file, 'w', encoding=CSV_ENCODING, newline='') as f:
+                writer = csv.writer(f, delimiter=CSV_DELIMITER, quoting=csv.QUOTE_MINIMAL)
+                writer.writerow(header)
+                writer.writerows(sorted_rows)
+            
+            # Формируем описание сортировки
+            sort_cols = []
+            if guid_idx >= 0:
+                sort_cols.append("GUID")
+            if name_idx >= 0:
+                sort_cols.append(header[name_idx])
+            if code_idx >= 0:
+                sort_cols.append(header[code_idx])
+            
+            sort_desc = ", ".join(sort_cols) if sort_cols else "без сортировки"
+            logger.info(f"  {csv_file.name}: отсортировано ({len(rows)} строк) по [{sort_desc}]")
+                
+        except Exception as e:
+            logger.error(f"Ошибка сортировки файла {csv_file.name}: {e}")
+    
+    logger.info("Сортировка файлов завершена")
+
+
 def clear_output_directory(output_dir: str, logger: logging.Logger) -> None:
     """Очищает директорию вывода."""
     output_path = Path(output_dir)
@@ -699,6 +804,9 @@ def main():
     # Настраиваем логирование
     logger = setup_logging(str(logs_dir), xml_path.name)
     
+    # Засекаем время начала
+    start_time = time.time()
+    
     logger.info("=" * 60)
     logger.info("Запуск парсера XML 1С -> CSV")
     logger.info(f"XML файл: {xml_path}")
@@ -731,14 +839,27 @@ def main():
         logger.info("=" * 60)
         remove_duplicates_from_csv_files(str(output_dir), logger)
         
+        # Сортируем строки в CSV файлах
         logger.info("=" * 60)
-        logger.info("Парсинг успешно завершён!")
+        sort_csv_files(str(output_dir), logger)
+        
+        # Вычисляем время выполнения
+        elapsed_time = time.time() - start_time
+        elapsed_str = f"{elapsed_time:.2f} сек"
+        if elapsed_time >= 60:
+            minutes = int(elapsed_time // 60)
+            seconds = elapsed_time % 60
+            elapsed_str = f"{minutes} мин {seconds:.2f} сек"
+        
+        logger.info("=" * 60)
+        logger.info(f"Парсинг успешно завершён! Время выполнения: {elapsed_str}")
         
         # Выводим итоговую информацию в консоль
         print()
         print("=" * 60)
         print(f"ИТОГО: Обработано объектов: {xml_parser.objects_processed}, "
               f"строк табличных частей: {xml_parser.tabular_rows_processed}")
+        print(f"Время выполнения: {elapsed_str}")
         print("=" * 60)
         
     except KeyboardInterrupt:
