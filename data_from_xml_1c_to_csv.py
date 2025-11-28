@@ -348,6 +348,118 @@ class XMLParser:
         )
 
 
+def _is_empty_value(value: str) -> bool:
+    """
+    Проверяет, является ли значение "пустым" для целей фильтрации.
+    
+    Пустыми считаются:
+    - NULL
+    - Пустая дата (0001-01-01T00:00:00)
+    - Булево false
+    - Пустая строка
+    """
+    if not value:
+        return True
+    value_lower = value.strip().lower()
+    return value_lower in ('null', '0001-01-01t00:00:00', 'false', '')
+
+
+def remove_empty_rows_from_csv_files(output_dir: str, logger: logging.Logger) -> None:
+    """
+    Удаляет пустые строки из всех CSV файлов в директории.
+    
+    Правила удаления:
+    1. Если есть колонки "Наименование" и "Код" и обе NULL - строка удаляется
+    2. Если есть только колонка "Наименование" (колонки "Код" нет) и она NULL - строка удаляется
+    3. Если нет колонок "Код" и "Наименование", но все остальные значения пустые 
+       (пустые даты и false булево считаются пустыми) - строка удаляется
+    """
+    output_path = Path(output_dir)
+    csv_files = list(output_path.glob("*.csv"))
+    
+    if not csv_files:
+        logger.info("Нет CSV файлов для удаления пустых строк")
+        return
+    
+    logger.info(f"Начало удаления пустых строк из {len(csv_files)} файлов...")
+    total_rows_removed = 0
+    
+    for csv_file in csv_files:
+        try:
+            # Читаем файл
+            with open(csv_file, 'r', encoding=CSV_ENCODING) as f:
+                reader = csv.reader(f, delimiter=CSV_DELIMITER)
+                header = next(reader, None)
+                if not header:
+                    continue
+                
+                rows = list(reader)
+            
+            original_count = len(rows)
+            
+            # Определяем наличие колонок "Наименование" и "Код"
+            has_name = "Наименование" in header
+            has_code = "Код" in header
+            name_idx = header.index("Наименование") if has_name else -1
+            code_idx = header.index("Код") if has_code else -1
+            
+            # Фильтруем строки
+            filtered_rows = []
+            for row in rows:
+                # Расширяем row до размера header если нужно
+                while len(row) < len(header):
+                    row.append(EMPTY_VALUE)
+                
+                should_remove = False
+                
+                if has_name and has_code:
+                    # Case 1: Есть обе колонки "Наименование" и "Код"
+                    # Удаляем если обе пустые
+                    name_val = row[name_idx] if name_idx < len(row) else EMPTY_VALUE
+                    code_val = row[code_idx] if code_idx < len(row) else EMPTY_VALUE
+                    if _is_empty_value(name_val) and _is_empty_value(code_val):
+                        should_remove = True
+                        
+                elif has_name and not has_code:
+                    # Case 2: Есть только "Наименование" (нет "Код")
+                    # Удаляем если "Наименование" пустое
+                    name_val = row[name_idx] if name_idx < len(row) else EMPTY_VALUE
+                    if _is_empty_value(name_val):
+                        should_remove = True
+                        
+                elif not has_name and not has_code:
+                    # Case 3: Нет ни "Код" ни "Наименование"
+                    # Удаляем если все значения пустые
+                    all_empty = all(_is_empty_value(val) for val in row)
+                    if all_empty:
+                        should_remove = True
+                
+                if not should_remove:
+                    filtered_rows.append(row)
+            
+            rows_removed = original_count - len(filtered_rows)
+            total_rows_removed += rows_removed
+            
+            # Перезаписываем файл только если были удалены строки
+            if rows_removed > 0:
+                with open(csv_file, 'w', encoding=CSV_ENCODING, newline='') as f:
+                    writer = csv.writer(f, delimiter=CSV_DELIMITER, quoting=csv.QUOTE_MINIMAL)
+                    writer.writerow(header)
+                    writer.writerows(filtered_rows)
+                
+                logger.info(
+                    f"  {csv_file.name}: удалено {rows_removed} пустых строк "
+                    f"(было {original_count}, стало {len(filtered_rows)})"
+                )
+            else:
+                logger.info(f"  {csv_file.name}: пустых строк не найдено ({original_count} строк)")
+                
+        except Exception as e:
+            logger.error(f"Ошибка обработки файла {csv_file.name}: {e}")
+    
+    logger.info(f"Удаление пустых строк завершено. Всего удалено: {total_rows_removed}")
+
+
 def remove_duplicates_from_csv_files(output_dir: str, logger: logging.Logger) -> None:
     """
     Удаляет дубликаты из всех CSV файлов в директории.
@@ -516,8 +628,12 @@ def main():
         xml_parser = XMLParser(str(xml_path), csv_manager, logger)
         xml_parser.parse(start_line=args.start_line)
         
-        # Закрываем файлы перед удалением дубликатов
+        # Закрываем файлы перед постобработкой
         csv_manager.close_all()
+        
+        # Удаляем пустые строки из CSV файлов
+        logger.info("=" * 60)
+        remove_empty_rows_from_csv_files(str(output_dir), logger)
         
         # Удаляем дубликаты из CSV файлов
         logger.info("=" * 60)
