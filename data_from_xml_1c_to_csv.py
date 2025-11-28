@@ -798,7 +798,8 @@ def main():
     
     # Определяем директории относительно XML файла
     base_dir = xml_path.parent
-    output_dir = base_dir / OUTPUT_DIR
+    # Подпапка output с именем XML файла (без расширения)
+    output_dir = base_dir / OUTPUT_DIR / xml_path.stem
     logs_dir = base_dir / LOGS_DIR
     
     # Настраиваем логирование
