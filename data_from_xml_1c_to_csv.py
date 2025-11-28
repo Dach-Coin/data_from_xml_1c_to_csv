@@ -204,6 +204,7 @@ class XMLParser:
         self.csv_manager = csv_manager
         self.logger = logger
         self.objects_processed = 0
+        self.tabular_rows_processed = 0
         self.current_line = 0
         
     def _extract_value(self, element: etree._Element) -> str:
@@ -246,6 +247,71 @@ class XMLParser:
         
         return EMPTY_VALUE
     
+    def _extract_owner_info(self, obj_elem: etree._Element, properties: Dict[str, str]) -> Dict[str, str]:
+        """
+        Извлекает информацию о владельце из элемента Объект.
+        
+        Args:
+            obj_elem: XML элемент Объект
+            properties: Уже извлечённые свойства объекта
+            
+        Returns:
+            Словарь с ключами _ВладелецGUID, _ВладелецНаименование, _ВладелецКод
+        """
+        owner_info = {"_ВладелецGUID": EMPTY_VALUE}
+        
+        # Ищем элемент Ссылка на первом уровне для GUID
+        ref_elem = obj_elem.find("Ссылка")
+        if ref_elem is not None:
+            for prop in ref_elem.findall("Свойство"):
+                prop_name = prop.get("Имя", "").strip("{}")
+                if "УникальныйИдентификатор" in prop_name or prop_name == "GUID":
+                    value_elem = prop.find("Значение")
+                    if value_elem is not None and value_elem.text:
+                        owner_info["_ВладелецGUID"] = value_elem.text.strip()
+                        break
+        
+        # Добавляем Наименование и Код из свойств объекта, если они есть
+        if "Наименование" in properties:
+            owner_info["_ВладелецНаименование"] = properties["Наименование"]
+        
+        if "Код" in properties:
+            owner_info["_ВладелецКод"] = properties["Код"]
+        
+        return owner_info
+    
+    def _process_tabular_part(self, tabular_elem: etree._Element, object_type: str, owner_info: Dict[str, str]) -> int:
+        """
+        Обрабатывает одну табличную часть объекта.
+        
+        Args:
+            tabular_elem: XML элемент ТабличнаяЧасть
+            object_type: Тип родительского объекта
+            owner_info: Информация о владельце (_ВладелецGUID, _ВладелецНаименование, _ВладелецКод)
+            
+        Returns:
+            Количество обработанных записей
+        """
+        tabular_name = tabular_elem.get("Имя", "unknown")
+        # Формируем тип для CSV файла: ТипОбъекта.ИмяТабличнойЧасти
+        tabular_type = f"{object_type}.{tabular_name}"
+        
+        records_count = 0
+        
+        # Обрабатываем все записи (<Запись>) в табличной части
+        for record_elem in tabular_elem.findall("Запись"):
+            # Извлекаем свойства записи
+            properties = self._extract_properties_from_element(record_elem)
+            
+            # Добавляем информацию о владельце
+            properties.update(owner_info)
+            
+            # Записываем в CSV
+            self.csv_manager.write_object(tabular_type, properties)
+            records_count += 1
+        
+        return records_count
+    
     def _extract_properties_from_element(self, element: etree._Element, prefix: str = "") -> Dict[str, str]:
         """Извлекает свойства из элемента (Объект или Ссылка)."""
         properties = {}
@@ -279,15 +345,26 @@ class XMLParser:
         # Извлекаем свойства (без метаданных _ИмяПравила и _Нпп)
         properties = self._extract_properties_from_element(obj_elem)
         
+        # Извлекаем информацию о владельце для табличных частей
+        owner_info = self._extract_owner_info(obj_elem, properties)
+        
         # Записываем в CSV
         self.csv_manager.write_object(object_type, properties)
         
         self.objects_processed += 1
         
+        # Обрабатываем табличные части
+        for child in obj_elem:
+            tag = etree.QName(child).localname if isinstance(child.tag, str) else child.tag
+            if tag == "ТабличнаяЧасть":
+                records_count = self._process_tabular_part(child, object_type, owner_info)
+                self.tabular_rows_processed += records_count
+        
         # Логируем прогресс
         if self.objects_processed % LOG_FLUSH_INTERVAL == 0:
             self.logger.info(
                 f"Обработано объектов: {self.objects_processed}, "
+                f"строк ТЧ: {self.tabular_rows_processed}, "
                 f"последняя строка XML: {self.current_line}, "
                 f"текущий тип: {object_type}"
             )
@@ -344,6 +421,7 @@ class XMLParser:
         
         self.logger.info(
             f"Парсинг завершён. Всего обработано объектов: {self.objects_processed}, "
+            f"строк табличных частей: {self.tabular_rows_processed}, "
             f"последняя строка: {self.current_line}"
         )
 
@@ -373,6 +451,7 @@ def remove_empty_rows_from_csv_files(output_dir: str, logger: logging.Logger) ->
     2. Если есть только колонка "Наименование" (колонки "Код" нет) и она NULL - строка удаляется
     3. Если нет колонок "Код" и "Наименование", но все остальные значения пустые 
        (пустые даты и false булево считаются пустыми) - строка удаляется
+    4. Для файлов *.ДополнительныеРеквизиты.csv: если колонка "Значение" пустая - строка удаляется
     """
     output_path = Path(output_dir)
     csv_files = list(output_path.glob("*.csv"))
@@ -403,6 +482,11 @@ def remove_empty_rows_from_csv_files(output_dir: str, logger: logging.Logger) ->
             name_idx = header.index("Наименование") if has_name else -1
             code_idx = header.index("Код") if has_code else -1
             
+            # Проверяем, является ли файл табличной частью ДополнительныеРеквизиты
+            is_dop_rekvizity = csv_file.name.endswith(".ДополнительныеРеквизиты.csv")
+            has_value_col = "Значение" in header
+            value_idx = header.index("Значение") if has_value_col else -1
+            
             # Фильтруем строки
             filtered_rows = []
             for row in rows:
@@ -412,27 +496,35 @@ def remove_empty_rows_from_csv_files(output_dir: str, logger: logging.Logger) ->
                 
                 should_remove = False
                 
-                if has_name and has_code:
-                    # Case 1: Есть обе колонки "Наименование" и "Код"
-                    # Удаляем если обе пустые
-                    name_val = row[name_idx] if name_idx < len(row) else EMPTY_VALUE
-                    code_val = row[code_idx] if code_idx < len(row) else EMPTY_VALUE
-                    if _is_empty_value(name_val) and _is_empty_value(code_val):
+                # Case 4: Для ДополнительныеРеквизиты - удаляем если "Значение" пустое
+                if is_dop_rekvizity and has_value_col:
+                    value_val = row[value_idx] if value_idx < len(row) else EMPTY_VALUE
+                    if _is_empty_value(value_val):
                         should_remove = True
-                        
-                elif has_name and not has_code:
-                    # Case 2: Есть только "Наименование" (нет "Код")
-                    # Удаляем если "Наименование" пустое
-                    name_val = row[name_idx] if name_idx < len(row) else EMPTY_VALUE
-                    if _is_empty_value(name_val):
-                        should_remove = True
-                        
-                elif not has_name and not has_code:
-                    # Case 3: Нет ни "Код" ни "Наименование"
-                    # Удаляем если все значения пустые
-                    all_empty = all(_is_empty_value(val) for val in row)
-                    if all_empty:
-                        should_remove = True
+                
+                # Стандартные правила (если ещё не удалено)
+                if not should_remove:
+                    if has_name and has_code:
+                        # Case 1: Есть обе колонки "Наименование" и "Код"
+                        # Удаляем если обе пустые
+                        name_val = row[name_idx] if name_idx < len(row) else EMPTY_VALUE
+                        code_val = row[code_idx] if code_idx < len(row) else EMPTY_VALUE
+                        if _is_empty_value(name_val) and _is_empty_value(code_val):
+                            should_remove = True
+                            
+                    elif has_name and not has_code:
+                        # Case 2: Есть только "Наименование" (нет "Код")
+                        # Удаляем если "Наименование" пустое
+                        name_val = row[name_idx] if name_idx < len(row) else EMPTY_VALUE
+                        if _is_empty_value(name_val):
+                            should_remove = True
+                            
+                    elif not has_name and not has_code:
+                        # Case 3: Нет ни "Код" ни "Наименование"
+                        # Удаляем если все значения пустые
+                        all_empty = all(_is_empty_value(val) for val in row)
+                        if all_empty:
+                            should_remove = True
                 
                 if not should_remove:
                     filtered_rows.append(row)
@@ -645,7 +737,8 @@ def main():
         # Выводим итоговую информацию в консоль
         print()
         print("=" * 60)
-        print(f"ИТОГО: Всего обработано объектов: {xml_parser.objects_processed}")
+        print(f"ИТОГО: Обработано объектов: {xml_parser.objects_processed}, "
+              f"строк табличных частей: {xml_parser.tabular_rows_processed}")
         print("=" * 60)
         
     except KeyboardInterrupt:
